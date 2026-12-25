@@ -10,7 +10,7 @@
 # 3. Writes the nginx config: basic auth on $PORT, an unauthenticated /healthz,
 #    and a WebSocket proxy to ttyd. ttyd listens on loopback only.
 # 4. Starts ttyd as user "debian" and nginx, then supervises both: one
-#    that exits or hangs is started again without ending the shells. Railway
+#    that exits, and a ttyd that hangs, is started again without ending the shells. Railway
 #    keeps calling /healthz on a live deploy and restarts the container when it
 #    fails, so busy programs must not make it fail: when memory runs out, the
 #    largest one is closed (guard_memory).
@@ -36,6 +36,7 @@ readonly TTYD_CHECK_INTERVAL=30
 readonly TTYD_MAX_FAILURES=6
 readonly PRESSURE_FILE="/sys/fs/cgroup/memory.pressure"
 readonly PRESSURE_LIMIT=5
+readonly STALL_MIN_US=100000 # 5 % of the 2 s between checks
 readonly PRESSURE_MAX_CHECKS=2
 readonly APP_CHECK_INTERVAL=2
 readonly APP_OOM_SCORE=500
@@ -253,7 +254,10 @@ wait_for_ttyd() {
 }
 
 start_nginx() {
-  nginx &
+  # A session of its own makes nginx a process group, so workers that outlive a
+  # crashed master, and still hold the port, can be ended with it.
+  [[ -z "$NGINX_PID" ]] || kill -KILL -- "-${NGINX_PID}" 2> /dev/null || true
+  setsid nginx &
   NGINX_PID=$!
 }
 
@@ -317,12 +321,17 @@ mark_apps() {
 }
 
 # Share of the last 10 s in which every process waited for memory, in PRESSURE.
+# That average falls slowly after memory is freed, so it only counts while the
+# total stall time (in microseconds, kept in STALLED) still grows.
 read_pressure() {
-  local kind avg10 _
+  local kind avg10 total _
   PRESSURE=0
-  while read -r kind avg10 _; do
+  while read -r kind avg10 _ _ total; do
     if [[ "$kind" == full && "$avg10" =~ ^avg10=([0-9]+) ]]; then
-      PRESSURE="${BASH_REMATCH[1]}"
+      if (( ${total#total=} - STALLED >= STALL_MIN_US )); then
+        PRESSURE="${avg10#avg10=}" PRESSURE="${PRESSURE%%.*}"
+      fi
+      STALLED="${total#total=}"
     fi
   done 2> /dev/null < "$PRESSURE_FILE"
 }
@@ -332,7 +341,7 @@ read_pressure() {
 # times out and Railway restarts everything, so the largest program is closed
 # first.
 guard_memory() {
-  local APP_PID="" APP_NAME="" PRESSURE=0 checks=0
+  local APP_PID="" APP_NAME="" PRESSURE=0 STALLED=0 checks=0
   trap - TERM INT
   set +e
   exec {TIMER_FD}<> "${RUN_DIR}/guard-timer"
