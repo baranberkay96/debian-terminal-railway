@@ -56,21 +56,13 @@ http {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "no-referrer" always;
 
-        # Railway healthcheck, no password. It goes through nginx to ttyd's
-        # /token endpoint, so it only passes when both processes are up. In
-        # auth-header mode ttyd answers {"token": ""}, which holds no secret.
+        # Railway healthcheck, no password. The entrypoint starts nginx after
+        # ttyd's first answer and restarts a ttyd that stops answering.
         location = /healthz {
             access_log off;
             auth_basic off;
-            limit_except GET {
-                deny all;
-            }
-            proxy_pass http://127.0.0.1:@TTYD_PORT@/token;
-            proxy_set_header Host $http_host;
-            proxy_set_header @AUTH_HEADER@ "railway-healthcheck";
-            proxy_set_header Authorization "";
-            proxy_connect_timeout 5s;
-            proxy_read_timeout 10s;
+            default_type text/plain;
+            return 200 "ok";
         }
 
         # Everything else needs the password: the page, /token and the /ws

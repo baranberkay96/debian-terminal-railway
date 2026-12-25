@@ -9,8 +9,11 @@
 # 2. Creates /home/debian on the Railway volume on first boot.
 # 3. Writes the nginx config: basic auth on $PORT, an unauthenticated /healthz,
 #    and a WebSocket proxy to ttyd. ttyd listens on loopback only.
-# 4. Starts ttyd as user "debian" and nginx, then supervises both. If either
-#    one exits, the container exits so Railway restarts it.
+# 4. Starts ttyd as user "debian" and nginx, then supervises both: one
+#    that exits or hangs is started again without ending the shells. Railway
+#    keeps calling /healthz on a live deploy and restarts the container when it
+#    fails, so busy programs must not make it fail: when memory runs out, the
+#    largest one is closed (guard_memory).
 set -Eeuo pipefail
 
 readonly LINUX_USER="debian"
@@ -26,9 +29,22 @@ readonly MAX_PASSWORD_BYTES=256
 readonly DEFAULT_PORT=8080
 readonly DEFAULT_USERNAME="debian"
 readonly DEFAULT_FONT_SIZE=15
+readonly RUN_DIR="/run/web-terminal"
+readonly RESTART_WINDOW=60
+readonly MAX_RESTARTS=10
+readonly TTYD_CHECK_INTERVAL=30
+readonly TTYD_MAX_FAILURES=6
+readonly PRESSURE_FILE="/sys/fs/cgroup/memory.pressure"
+readonly PRESSURE_LIMIT=5
+readonly PRESSURE_MAX_CHECKS=2
+readonly APP_CHECK_INTERVAL=2
+readonly APP_OOM_SCORE=500
+readonly APP_MIN_PAGES=4096 # 16 MiB in 4 KiB pages
 
 TTYD_PID=""
 NGINX_PID=""
+WATCH_PID=""
+GUARD_PID=""
 LOGIN_LOCKED="false"
 
 log() { printf '[debian-terminal] %s\n' "$*" >&2; }
@@ -220,6 +236,7 @@ start_ttyd() {
     setpriv --reuid="$LINUX_USER" --regid="$LINUX_USER" --init-groups -- \
     /usr/local/bin/ttyd "${ttyd_args[@]}" &
   TTYD_PID=$!
+  printf '%s\n' "$TTYD_PID" > "${RUN_DIR}/ttyd.pid"
 }
 
 wait_for_ttyd() {
@@ -240,7 +257,101 @@ start_nginx() {
   NGINX_PID=$!
 }
 
+# The two background loops below use bash builtins only. Starting a program can
+# fail when the container is out of processes, which ends a bash subshell, and
+# stalls when it is out of memory.
+
+# pause SECONDS: sleep without a process. Needs an open TIMER_FD.
+pause() {
+  read -r -t "$1" -u "$TIMER_FD" || true
+}
+
+ttyd_answers() {
+  local fd status=""
+  { exec {fd}<> "/dev/tcp/127.0.0.1/${TTYD_PORT}"; } 2> /dev/null || return 1
+  printf 'GET /token HTTP/1.0\r\nHost: 127.0.0.1\r\n%s: watchdog\r\n\r\n' "$AUTH_HEADER" >&"$fd" 2> /dev/null
+  read -r -t 10 -u "$fd" status
+  exec {fd}>&-
+  [[ "$status" == HTTP/*" 200"* ]]
+}
+
+# Ends a ttyd that hangs; supervise() starts it again. tmux sessions survive.
+watch_ttyd() {
+  local failures=0 pid=""
+  trap - TERM INT
+  trap '' PIPE
+  set +e
+  exec {TIMER_FD}<> "${RUN_DIR}/watch-timer"
+  while true; do
+    pause "$TTYD_CHECK_INTERVAL"
+    if ttyd_answers; then
+      failures=0
+    elif (( ++failures >= TTYD_MAX_FAILURES )); then
+      log "WARNING: ttyd has not answered for $(( failures * TTYD_CHECK_INTERVAL )) s. Restarting it."
+      read -r pid < "${RUN_DIR}/ttyd.pid" && kill -KILL "$pid" 2> /dev/null
+      failures=0
+    fi
+  done
+}
+
+# Gives every larger program a high OOM score, so the kernel ends it before the
+# terminal, and puts the largest one in APP_PID and APP_NAME. The terminal
+# itself, shells and package installs are left alone.
+mark_apps() {
+  local dir name pages adj largest=0
+  APP_PID="" APP_NAME=""
+  for dir in /proc/[0-9]*; do
+    { read -r _ pages _ < "${dir}/statm" && read -r name < "${dir}/comm" && read -r adj < "${dir}/oom_score_adj"; } 2> /dev/null || continue
+    (( pages >= APP_MIN_PAGES )) || continue
+    case "$name" in
+      ttyd | nginx | tini | podman-init | tmux* | *-terminal-* | bash | sh | zsh | fish | sudo) continue ;;
+      apt* | dpkg* | apk | pacman* | dnf* | rpm*) continue ;;
+    esac
+    if (( adj < APP_OOM_SCORE )); then
+      { printf '%s' "$APP_OOM_SCORE" > "${dir}/oom_score_adj"; } 2> /dev/null
+    fi
+    if (( pages > largest )); then
+      largest="$pages" APP_PID="${dir#/proc/}" APP_NAME="$name"
+    fi
+  done
+}
+
+# Share of the last 10 s in which every process waited for memory, in PRESSURE.
+read_pressure() {
+  local kind avg10 _
+  PRESSURE=0
+  while read -r kind avg10 _; do
+    if [[ "$kind" == full && "$avg10" =~ ^avg10=([0-9]+) ]]; then
+      PRESSURE="${BASH_REMATCH[1]}"
+    fi
+  done 2> /dev/null < "$PRESSURE_FILE"
+}
+
+# Just below its memory limit a container can stall for minutes, re-reading
+# program code from disk, before the kernel's OOM killer acts. /healthz then
+# times out and Railway restarts everything, so the largest program is closed
+# first.
+guard_memory() {
+  local APP_PID="" APP_NAME="" PRESSURE=0 checks=0
+  trap - TERM INT
+  set +e
+  exec {TIMER_FD}<> "${RUN_DIR}/guard-timer"
+  while true; do
+    pause "$APP_CHECK_INTERVAL"
+    mark_apps
+    read_pressure
+    if (( PRESSURE < PRESSURE_LIMIT )); then
+      checks=0
+    elif (( ++checks >= PRESSURE_MAX_CHECKS )) && [[ -n "$APP_PID" ]]; then
+      log "WARNING: out of memory: closing '${APP_NAME}' (pid ${APP_PID}) to keep the terminal responsive. Give the service more RAM to run larger programs."
+      kill -KILL "$APP_PID" 2> /dev/null
+      checks=0
+    fi
+  done
+}
+
 stop_all() {
+  kill "$WATCH_PID" "$GUARD_PID" 2> /dev/null || true
   # Hang up the tmux server first so shells exit cleanly and save their history.
   as_user env HOME="$HOME_DIR" tmux kill-server > /dev/null 2>&1 || true
   [[ -n "$TTYD_PID" ]] && kill -TERM "$TTYD_PID" 2> /dev/null || true
@@ -256,11 +367,26 @@ on_signal() {
 }
 
 supervise() {
-  local status=0
+  local failures=0 window=$SECONDS
   trap 'on_signal TERM' TERM
   trap 'on_signal INT' INT
-  wait -n "$TTYD_PID" "$NGINX_PID" || status=$?
-  log "ttyd or nginx exited (status ${status}). Stopping the container so Railway restarts it."
+  while true; do
+    wait -n "$TTYD_PID" "$NGINX_PID" || true
+    if (( SECONDS - window > RESTART_WINDOW )); then
+      window=$SECONDS failures=0
+    fi
+    (( ++failures <= MAX_RESTARTS )) || break
+    sleep 1
+    if ! kill -0 "$TTYD_PID" 2> /dev/null; then
+      log "WARNING: ttyd exited. Starting it again; tmux sessions keep running."
+      start_ttyd
+    fi
+    if ! kill -0 "$NGINX_PID" 2> /dev/null; then
+      log "WARNING: nginx exited. Starting it again."
+      start_nginx
+    fi
+  done
+  log "ttyd or nginx keeps exiting. Stopping the container so Railway restarts it."
   trap - TERM INT
   stop_all
   exit 1
@@ -274,9 +400,16 @@ main() {
   # Only the hash is kept. Neither ttyd, nginx nor the shells see the password.
   unset PASSWORD
   restore_apt_packages
+  rm -rf "$RUN_DIR"
+  install -d -m 0755 "$RUN_DIR"
+  mkfifo -m 0600 "${RUN_DIR}/watch-timer" "${RUN_DIR}/guard-timer"
   start_ttyd
   wait_for_ttyd
   start_nginx
+  watch_ttyd &
+  WATCH_PID=$!
+  guard_memory &
+  GUARD_PID=$!
   log "Ready on port ${PORT}: browser login '${USERNAME}', Linux user '${LINUX_USER}', tmux sessions ${TERMINAL_TMUX}."
   if [[ "$LOGIN_LOCKED" == "true" ]]; then
     log "WARNING: the login is locked until PASSWORD is fixed (see the warning above)."
